@@ -1,0 +1,77 @@
+name: Build Windows exe
+
+# Builds the Windows installer on a free GitHub runner.
+# Run it from the Actions tab: "Build Windows exe" -> "Run workflow".
+# The installer is the "OpenTrader-windows-installer" artifact of the run:
+# OpenTrader_<version>_x64-setup.exe (NSIS). No signing key is needed.
+#
+# The repository can hold the project two ways:
+#   - the source folders directly (opentrader/, lightweight-charts-drawing/), or
+#   - only OpenTrader-XAUUSD-web.zip (the GitHub website upload, one file).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: opentrader
+    steps:
+      - name: Get the files
+        uses: actions/checkout@v7
+
+      # Website uploads keep the project inside one zip file. Unpack it so the
+      # folders sit at the same place as in the source layout.
+      - name: Unpack the project zip
+        shell: pwsh
+        working-directory: .
+        run: |
+          $zip = if (Test-Path "OpenTrader-XAUUSD-web.zip") { "OpenTrader-XAUUSD-web.zip" }
+                 elseif (Test-Path "OpenTrader-XAUUSD-web-FIXED.zip") { "OpenTrader-XAUUSD-web-FIXED.zip" }
+                 else { $null }
+          if ($zip) {
+            tar -xf $zip
+          }
+          if (-not (Test-Path "opentrader/package-lock.json")) {
+            Write-Error "opentrader/package-lock.json not found! Make sure OpenTrader-XAUUSD-web.zip is at the root of the repo."
+            exit 1
+          }
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: opentrader/src-tauri -> target
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # src/bindings.ts is generated from the Rust commands and is gitignored;
+      # the frontend imports it, so make it before the build.
+      - name: Generate TypeScript bindings
+        working-directory: opentrader/src-tauri
+        run: cargo test --lib export_bindings
+
+      # Runs `npm run build` (the frontend) first, then compiles Rust and packs
+      # the NSIS installer.
+      - name: Build the installer
+        run: npx tauri build --bundles nsis
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenTrader-windows-installer
+          path: opentrader/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
